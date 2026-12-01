@@ -84,9 +84,9 @@ func summaryScore(path string, c domain.Chunk) float64 {
 // chunk ID. Batches run with bounded concurrency against the enhancer model;
 // every failure path just leaves summaries empty — enrichment is an upgrade,
 // never a dependency.
-func (s *Service) summarizeChunks(ctx context.Context, cfg EnhanceConfig, chunks []domain.Chunk, texts []string, pathOf map[string]string) map[string]string {
+func (s *Service) summarizeChunks(ctx context.Context, cfg EnhanceConfig, chunks []domain.Chunk, texts []string, pathOf map[string]string, checkGroup func(context.Context, []domain.Chunk) (map[string]bool, error)) map[string]string {
 	type item struct {
-		id    string
+		chunk domain.Chunk
 		path  string
 		text  string
 		score float64
@@ -100,7 +100,7 @@ func (s *Service) summarizeChunks(ctx context.Context, cfg EnhanceConfig, chunks
 		if len(text) > summarizeSnippetMax {
 			text = text[:summarizeSnippetMax]
 		}
-		items = append(items, item{id: c.ID, path: logicalPath(pathOf[c.BlobName]), text: text, score: summaryScore(pathOf[c.BlobName], c)})
+		items = append(items, item{chunk: c, path: logicalPath(pathOf[c.BlobName]), text: text, score: summaryScore(pathOf[c.BlobName], c)})
 	}
 	if len(items) == 0 {
 		return nil
@@ -124,6 +124,13 @@ func (s *Service) summarizeChunks(ctx context.Context, cfg EnhanceConfig, chunks
 	}
 	bctx, cancel := context.WithTimeout(ctx, summarizeBudget)
 	defer cancel()
+	checkBatch := func(batch []item) (map[string]bool, error) {
+		group := make([]domain.Chunk, len(batch))
+		for i, it := range batch {
+			group[i] = it.chunk
+		}
+		return checkGroup(bctx, group)
+	}
 
 	out := map[string]string{}
 	var mu sync.Mutex
@@ -139,6 +146,20 @@ func (s *Service) summarizeChunks(ctx context.Context, cfg EnhanceConfig, chunks
 		go func(batch []item) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			live, err := checkBatch(batch)
+			if err != nil {
+				return
+			}
+			kept := make([]item, 0, len(batch))
+			for _, it := range batch {
+				if live[it.chunk.ID] {
+					kept = append(kept, it)
+				}
+			}
+			batch = kept
+			if len(batch) == 0 {
+				return
+			}
 			var prompt strings.Builder
 			for i, it := range batch {
 				fmt.Fprintf(&prompt, "### %d — %s\n%s\n\n", i+1, it.path, it.text)
@@ -164,10 +185,14 @@ func (s *Service) summarizeChunks(ctx context.Context, cfg EnhanceConfig, chunks
 				return
 			}
 			parsed := parseSummaries(response.Choices[0].Message.Content, len(batch))
+			live, err = checkBatch(batch)
+			if err != nil {
+				return
+			}
 			mu.Lock()
 			for i, summary := range parsed {
-				if summary != "" {
-					out[batch[i].id] = summary
+				if summary != "" && live[batch[i].chunk.ID] {
+					out[batch[i].chunk.ID] = summary
 				}
 			}
 			mu.Unlock()

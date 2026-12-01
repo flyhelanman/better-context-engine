@@ -122,9 +122,13 @@ type Store interface {
 	// and a 5x smaller scan is worth the approximation because the surviving
 	// subset gets full per-chunk scoring in the pipeline anyway.
 	TopVectorBlobs(ctx context.Context, names []string, modelID string, query []float32, k int) ([]string, error)
-	// BlobsMissingEmbeddings lists up to limit blob names that still have
+	// LiveBlobNames returns existing blobs reachable from an archived project,
+	// latest user checkpoint, current repository snapshot or file manifest.
+	// Unreferenced historical snapshots do not make a blob live.
+	LiveBlobNames(context.Context, []string) (map[string]bool, error)
+	// BlobsMissingEmbeddings lists up to limit live blob names that still have
 	// chunks without a vector for the given model — the restart-recovery
-	// backfill's work queue.
+	// backfill's work queue. Retained orphan data is not embedded.
 	BlobsMissingEmbeddings(context.Context, string, int) ([]string, error)
 	CreateSnapshot(context.Context, domain.Snapshot) error
 	SnapshotByID(context.Context, string) (domain.Snapshot, error)

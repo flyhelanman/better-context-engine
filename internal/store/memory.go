@@ -492,11 +492,55 @@ func topKeysByScore[V int | float64](scores map[string]V, k int) []string {
 	}
 	return keys
 }
+
+// liveBlobNamesLocked requires m.mu to be held for reading.
+func (m *Memory) liveBlobNamesLocked() map[string]bool {
+	live := map[string]bool{}
+	snapshots := map[string]bool{}
+	for _, projects := range m.aceProjs {
+		for _, p := range projects {
+			snapshots[p.SnapshotID] = true
+		}
+	}
+	for _, id := range m.userCkpts {
+		snapshots[id] = true
+	}
+	for id, repo := range m.repos {
+		snapshots[repo.SnapshotID] = true
+		for _, f := range m.files[id] {
+			live[f.BlobName] = true
+		}
+	}
+	for id := range snapshots {
+		for _, name := range m.snapshots[id].BlobNames {
+			live[name] = true
+		}
+	}
+	return live
+}
+
+func (m *Memory) LiveBlobNames(_ context.Context, names []string) (map[string]bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	live := m.liveBlobNamesLocked()
+	out := map[string]bool{}
+	for _, name := range names {
+		if _, exists := m.blobs[name]; exists && live[name] {
+			out[name] = true
+		}
+	}
+	return out, nil
+}
+
 func (m *Memory) BlobsMissingEmbeddings(_ context.Context, modelID string, limit int) ([]string, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	live := m.liveBlobNamesLocked()
 	names := []string{}
 	for blobName, chunks := range m.chunks {
+		if !live[blobName] {
+			continue
+		}
 		for _, c := range chunks {
 			if _, ok := m.vectorForChunk(c.ID, modelID); !ok {
 				names = append(names, blobName)

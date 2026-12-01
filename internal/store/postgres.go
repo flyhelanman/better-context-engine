@@ -1018,18 +1018,49 @@ func (p *Postgres) TopVectorBlobs(ctx context.Context, names []string, modelID s
 	return out, nil
 }
 
+// Both queue selection and batch revalidation use the same reachability rule.
+// A snapshot retained only for GC/client grace does not justify new model calls.
+const liveEmbeddingBlobPredicate = `(
+	EXISTS (SELECT 1 FROM repository_files rf WHERE rf.blob_name=b.name)
+	OR EXISTS (SELECT 1 FROM snapshot_blobs sb WHERE sb.blob_name=b.name
+		AND sb.snapshot_id IN (
+			SELECT snapshot_id FROM user_ace_projects
+			UNION SELECT snapshot_id FROM user_checkpoints
+			UNION SELECT snapshot_id FROM repositories WHERE snapshot_id<>''))
+)`
+
+func (p *Postgres) LiveBlobNames(ctx context.Context, names []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(names) == 0 {
+		return out, nil
+	}
+	rows, err := p.db.QueryContext(ctx, `SELECT b.name FROM blobs b WHERE b.name=ANY($1) AND `+liveEmbeddingBlobPredicate, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out[name] = true
+	}
+	return out, rows.Err()
+}
+
 func (p *Postgres) BlobsMissingEmbeddings(ctx context.Context, modelID string, limit int) ([]string, error) {
-	query := `SELECT DISTINCT c.blob_name FROM chunks c WHERE
+	query := `SELECT DISTINCT c.blob_name FROM chunks c JOIN blobs b ON b.name=c.blob_name WHERE (
 		(c.content_hash='' AND NOT EXISTS (SELECT 1 FROM chunk_vectors cv WHERE cv.chunk_id=c.id AND cv.model_id=$1))
 		OR (c.content_hash<>'' AND NOT EXISTS (SELECT 1 FROM hash_vectors hv WHERE hv.content_hash=c.content_hash AND hv.model_id=$1))
-		LIMIT $2`
+		) AND ` + liveEmbeddingBlobPredicate + ` LIMIT $2`
 	if p.legacyVec.Load() {
 		// Rows still waiting in the old bytea tables must not look missing, or
 		// the backfill would pay the embedding API again for every one.
-		query = `SELECT DISTINCT c.blob_name FROM chunks c WHERE
+		query = `SELECT DISTINCT c.blob_name FROM chunks c JOIN blobs b ON b.name=c.blob_name WHERE (
 		(c.content_hash='' AND NOT EXISTS (SELECT 1 FROM chunk_vectors cv WHERE cv.chunk_id=c.id AND cv.model_id=$1) AND NOT EXISTS (SELECT 1 FROM chunk_embeddings ce WHERE ce.chunk_id=c.id AND ce.model_id=$1))
 		OR (c.content_hash<>'' AND NOT EXISTS (SELECT 1 FROM hash_vectors hv WHERE hv.content_hash=c.content_hash AND hv.model_id=$1) AND NOT EXISTS (SELECT 1 FROM hash_embeddings he WHERE he.content_hash=c.content_hash AND he.model_id=$1))
-		LIMIT $2`
+		) AND ` + liveEmbeddingBlobPredicate + ` LIMIT $2`
 	}
 	rows, err := p.db.QueryContext(ctx, query, modelID, limit)
 	if err != nil {

@@ -330,7 +330,7 @@ func (s *Service) finishEmbedding(repoID string, job domain.IndexJob, blobNames 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	embedStart := time.Now()
-	_, err := s.embedMissing(ctx, cfg, blobNames)
+	_, err := s.embedMissing(ctx, cfg, blobNames, false)
 	job.EmbeddingMS = time.Since(embedStart).Milliseconds()
 	s.completeJob(ctx, repoID, job, start, err)
 	if repo, rerr := s.store.RepositoryByID(ctx, repoID); rerr == nil {
@@ -358,7 +358,7 @@ func (s *Service) EnsureEmbeddingsAsync(blobNames []string) {
 		if !cfg.enabled() {
 			return
 		}
-		_, _ = s.embedMissing(ctx, cfg, blobNames)
+		_, _ = s.embedMissing(ctx, cfg, blobNames, false)
 	}()
 }
 
@@ -393,7 +393,7 @@ func (s *Service) drainMissingEmbeddings() {
 			cancel()
 			return
 		}
-		done, err := s.embedMissing(ctx, cfg, names)
+		done, err := s.embedMissing(ctx, cfg, names, true)
 		cancel()
 		if err != nil {
 			slog.Warn("embedding backfill: batch error", "embedded", done, "error", err)
@@ -412,12 +412,21 @@ func (s *Service) drainMissingEmbeddings() {
 // embedMissing embeds every chunk of the given blobs that has no vector for
 // the configured model yet. Blobs are claimed so concurrent sync jobs and the
 // batch-upload path never embed the same blob twice; already-embedded chunks
-// are skipped, which makes retries after partial failures cheap.
-func (s *Service) embedMissing(ctx context.Context, cfg EmbeddingConfig, blobNames []string) (int, error) {
+// are skipped, which makes retries after partial failures cheap. Periodic work
+// requires live references; explicit uploads may precede checkpoint creation.
+func (s *Service) embedMissing(ctx context.Context, cfg EmbeddingConfig, blobNames []string, liveOnly bool) (int, error) {
 	claimed := s.claimEmbedding(blobNames)
 	defer s.releaseEmbedding(claimed)
 	if len(claimed) == 0 {
 		return 0, nil
+	}
+	checkBlobs := s.store.ExistingBlobNames
+	if liveOnly {
+		checkBlobs = s.store.LiveBlobNames
+	}
+	eligible, err := checkBlobs(ctx, claimed)
+	if err != nil || len(eligible) == 0 {
+		return 0, err
 	}
 	chunks, err := s.store.ChunksByBlobNames(ctx, claimed)
 	if err != nil || len(chunks) == 0 {
@@ -436,8 +445,15 @@ func (s *Service) embedMissing(ctx context.Context, cfg EmbeddingConfig, blobNam
 	// all pass). This matters during rapid re-uploads, when two versions of
 	// a file are pending at once and most chunks are shared between them.
 	seenHash := map[string]bool{}
+	hashBlobs := map[string][]string{}
 	pending := make([]domain.Chunk, 0, len(chunks))
 	for _, c := range chunks {
+		if !eligible[c.BlobName] {
+			continue
+		}
+		if c.ContentHash != "" {
+			hashBlobs[c.ContentHash] = append(hashBlobs[c.ContentHash], c.BlobName)
+		}
 		if _, ok := existing[c.ID]; ok {
 			continue
 		}
@@ -451,6 +467,36 @@ func (s *Service) embedMissing(ctx context.Context, cfg EmbeddingConfig, blobNam
 	}
 	if len(pending) == 0 {
 		return 0, nil
+	}
+	checkGroup := func(ctx context.Context, group []domain.Chunk) (map[string]bool, error) {
+		names := map[string]bool{}
+		for _, c := range group {
+			names[c.BlobName] = true
+			for _, name := range hashBlobs[c.ContentHash] {
+				names[name] = true
+			}
+		}
+		uniq := make([]string, 0, len(names))
+		for name := range names {
+			uniq = append(uniq, name)
+		}
+		live, err := checkBlobs(ctx, uniq)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]bool{}
+		for _, c := range group {
+			out[c.ID] = live[c.BlobName]
+			// Hash-keyed results still serve a live duplicate even if the
+			// representative blob lost its last reference during the call.
+			for _, name := range hashBlobs[c.ContentHash] {
+				if live[name] {
+					out[c.ID] = true
+					break
+				}
+			}
+		}
+		return out, nil
 	}
 	needed := map[string]bool{}
 	for _, c := range pending {
@@ -488,6 +534,15 @@ func (s *Service) embedMissing(ctx context.Context, cfg EmbeddingConfig, blobNam
 		if len(summaries) == 0 {
 			return
 		}
+		live, err := checkGroup(ctx, pending)
+		if err != nil {
+			return
+		}
+		for id := range summaries {
+			if !live[id] {
+				delete(summaries, id)
+			}
+		}
 		_ = s.store.UpdateChunkSummaries(ctx, summaries)
 		for i := range pending {
 			if summary, ok := summaries[pending[i].ID]; ok {
@@ -497,7 +552,7 @@ func (s *Service) embedMissing(ctx context.Context, cfg EmbeddingConfig, blobNam
 	}
 	applySummaries(ruleSummaries(pending, blobPath, blobContent))
 	if enh := s.enhanceConfig(ctx); enh.summariesEnabled() {
-		applySummaries(s.summarizeChunks(ctx, enh, pending, texts, blobPath))
+		applySummaries(s.summarizeChunks(ctx, enh, pending, texts, blobPath, checkGroup))
 	}
 	for i, c := range pending {
 		texts[i] = embedDocText(blobPath[c.BlobName], c, texts[i])
@@ -514,6 +569,48 @@ func (s *Service) embedMissing(ctx context.Context, cfg EmbeddingConfig, blobNam
 		firstErr error
 	)
 	sem := make(chan struct{}, embedCommitConcurrency)
+	embedGroup := func(group []domain.Chunk, texts []string) (int, error) {
+		// A group may have waited behind several model calls since selection.
+		// Fail closed on lookup errors, and drop blobs deleted while waiting.
+		live, err := checkGroup(ctx, group)
+		if err != nil {
+			return 0, err
+		}
+		kept := make([]domain.Chunk, 0, len(group))
+		inputs := make([]string, 0, len(texts))
+		for i, c := range group {
+			if live[c.ID] {
+				kept = append(kept, c)
+				inputs = append(inputs, texts[i])
+			}
+		}
+		if len(kept) == 0 {
+			return 0, nil
+		}
+		vectors, err := embedTexts(ctx, cfg, inputs)
+		if err != nil {
+			return 0, err
+		}
+		// Requests already in flight cannot be recalled. Their completion must
+		// not recreate vectors for blobs that lost eligibility meanwhile.
+		live, err = checkGroup(ctx, kept)
+		if err != nil {
+			return 0, err
+		}
+		puts := make([]domain.ChunkEmbedding, 0, len(kept))
+		for i, c := range kept {
+			if live[c.ID] {
+				puts = append(puts, domain.ChunkEmbedding{ChunkID: c.ID, ContentHash: c.ContentHash, ModelID: cfg.Model, Dims: len(vectors[i]), Vector: vectors[i]})
+			}
+		}
+		if len(puts) == 0 {
+			return 0, nil
+		}
+		if err := s.store.PutEmbeddings(ctx, puts); err != nil {
+			return 0, err
+		}
+		return len(puts), nil
+	}
 	for start := 0; start < len(pending); start += embedCommitSize {
 		end := start + embedCommitSize
 		if end > len(pending) {
@@ -525,21 +622,10 @@ func (s *Service) embedMissing(ctx context.Context, cfg EmbeddingConfig, blobNam
 		go func(group []domain.Chunk, groupTexts []string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			vectors, err := embedTexts(ctx, cfg, groupTexts)
-			if err == nil {
-				puts := make([]domain.ChunkEmbedding, 0, len(group))
-				for i, c := range group {
-					puts = append(puts, domain.ChunkEmbedding{ChunkID: c.ID, ContentHash: c.ContentHash, ModelID: cfg.Model, Dims: len(vectors[i]), Vector: vectors[i]})
-				}
-				if err = s.store.PutEmbeddings(ctx, puts); err == nil {
-					mu.Lock()
-					done += len(puts)
-					mu.Unlock()
-					return
-				}
-			}
+			n, err := embedGroup(group, groupTexts)
 			mu.Lock()
-			if firstErr == nil {
+			done += n
+			if err != nil && firstErr == nil {
 				firstErr = err
 			}
 			mu.Unlock()
